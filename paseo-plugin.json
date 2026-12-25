@@ -1,0 +1,9 @@
+{
+  "id": "copilot-usage",
+  "name": "Copilot Usage",
+  "icon": "icon.png",
+  "description": "Shows GitHub Copilot quota balances in Paseo Usage.",
+  "requirements": {
+    "paseo": ">=0.22.4"
+  }
+}
