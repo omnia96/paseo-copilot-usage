@@ -348,6 +348,27 @@ function quotaMeta(
   };
 }
 
+function hasNoIncludedQuota(snapshot: QuotaSnapshot): boolean {
+  if (snapshot.hasQuota !== false) return false;
+  const hasEntitlement =
+    snapshot.entitlementRequests !== undefined &&
+    snapshot.entitlementRequests !== null &&
+    snapshot.entitlementRequests > 0;
+  const hasUsage =
+    snapshot.usedRequests !== undefined &&
+    snapshot.usedRequests !== null &&
+    snapshot.usedRequests > 0;
+  const hasRemaining =
+    snapshot.remainingPercentage !== undefined &&
+    snapshot.remainingPercentage !== null &&
+    snapshot.remainingPercentage > 0;
+  return !hasEntitlement && !hasUsage && !hasRemaining;
+}
+
+function roundPct(value: number): number {
+  return Math.round(Math.max(0, Math.min(100, value)) * 100) / 100;
+}
+
 function pickPrimaryQuotaKey(snapshots: Record<string, QuotaSnapshot>): string | undefined {
   const isTokenBased = Object.values(snapshots).some((s) => s.tokenBasedBilling === true);
   const preferredOrder = isTokenBased
@@ -358,7 +379,7 @@ function pickPrimaryQuotaKey(snapshots: Record<string, QuotaSnapshot>): string |
     const snapshot = snapshots[key];
     if (
       snapshot &&
-      snapshot.hasQuota !== false &&
+      !hasNoIncludedQuota(snapshot) &&
       snapshot.isUnlimitedEntitlement !== true
     ) {
       return key;
@@ -366,11 +387,11 @@ function pickPrimaryQuotaKey(snapshots: Record<string, QuotaSnapshot>): string |
   }
   return Object.entries(snapshots).find(
     ([, snapshot]) =>
-      snapshot.hasQuota !== false && snapshot.isUnlimitedEntitlement !== true,
+      !hasNoIncludedQuota(snapshot) && snapshot.isUnlimitedEntitlement !== true,
   )?.[0];
 }
 
-function createReport(data: QuotaResponse): UsageReport {
+export function createReport(data: QuotaResponse): UsageReport {
   const windows: UsageWindow[] = [];
   const balances: UsageBalance[] = [];
   const details: UsageDetail[] = [];
@@ -406,7 +427,7 @@ function createReport(data: QuotaResponse): UsageReport {
       details.push({ id: key, label: meta.label, value: "Unlimited" });
       continue;
     }
-    if (snapshot.hasQuota === false) {
+    if (hasNoIncludedQuota(snapshot)) {
       details.push({ id: key, label: meta.label, value: "No included quota" });
       continue;
     }
@@ -425,9 +446,9 @@ function createReport(data: QuotaResponse): UsageReport {
           : undefined;
     const usedPct =
       snapshot.remainingPercentage != null
-        ? Math.max(0, Math.min(100, 100 - snapshot.remainingPercentage))
+        ? roundPct(100 - snapshot.remainingPercentage)
         : limit !== undefined && limit > 0 && used !== undefined
-          ? Math.max(0, Math.min(100, (used / limit) * 100))
+          ? roundPct((used / limit) * 100)
           : undefined;
 
     if (usedPct !== undefined) {
