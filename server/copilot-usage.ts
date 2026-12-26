@@ -1,105 +1,322 @@
-import { execCommand } from "@getpaseo/plugin/server";
+import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import {
   balanceToneFromRemaining,
   hashAccountKey,
+  isWrapperLaunch,
   toneFromUsedPct,
+  unavailable,
+  windowFromUsedPct,
+  type UsageAccount,
   type UsageBalance,
   type UsageDetail,
   type UsageReport,
+  type UsageScope,
   type UsageSourceRegistration,
+  type UsageWindow,
 } from "@getpaseo/plugin/server/usage";
 import { z } from "zod";
 
-const commandTimeoutMs = 10_000;
+const rpcTimeoutMs = 15_000;
+const maxStdoutBytes = 1024 * 1024;
+const copilotBinary = "copilot";
 
 const inputSchema = z
   .object({
-    accountId: z.number().int().positive(),
+    login: z.string().min(1),
+    host: z.string().min(1),
+    command: z.string().min(1).optional(),
+    copilotHome: z.string().min(1).optional(),
   })
   .strict();
 
 const optionalNumber = z.number().finite().nullable().optional();
 
+const authStatusSchema = z
+  .object({
+    isAuthenticated: z.boolean(),
+    authType: z.string().optional(),
+    host: z.string().optional(),
+    login: z.string().optional(),
+    statusMessage: z.string().optional(),
+  })
+  .passthrough();
+
 const quotaSnapshotSchema = z
   .object({
-    quota_id: z.string().optional(),
-    has_quota: z.boolean().optional(),
-    unlimited: z.boolean().optional(),
-    credits_used: optionalNumber,
-    entitlement: optionalNumber,
-    quota_remaining: optionalNumber,
-    remaining: optionalNumber,
-    percent_remaining: optionalNumber,
-    overage_count: optionalNumber,
-    overage_permitted: z.boolean().optional(),
-    timestamp_utc: z.string().optional(),
+    isUnlimitedEntitlement: z.boolean().optional(),
+    entitlementRequests: optionalNumber,
+    usedRequests: optionalNumber,
+    usageAllowedWithExhaustedQuota: z.boolean().optional(),
+    overage: optionalNumber,
+    overageAllowedWithExhaustedQuota: z.boolean().optional(),
+    remainingPercentage: optionalNumber,
+    resetDate: z.string().nullish(),
+    hasQuota: z.boolean().optional(),
+    tokenBasedBilling: z.boolean().optional(),
   })
   .passthrough();
 
 const quotaResponseSchema = z
   .object({
-    id: z.number().int().positive(),
-    login: z.string().min(1),
-    copilot_plan: z.string().nullish(),
-    quota_reset_date_utc: z.string().nullish(),
-    quota_snapshots: z.record(z.string(), quotaSnapshotSchema),
+    quotaSnapshots: z.record(z.string(), quotaSnapshotSchema),
   })
   .passthrough();
 
-const githubUserSchema = z.object({
-  id: z.number().int().positive(),
-  login: z.string().min(1),
-});
+const rpcResponseSchema = z
+  .object({
+    id: z.union([z.number(), z.string()]).optional(),
+    result: z.unknown().optional(),
+    error: z
+      .object({
+        code: z.number().optional(),
+        message: z.string().optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
 
+type AuthStatus = z.infer<typeof authStatusSchema>;
 type QuotaSnapshot = z.infer<typeof quotaSnapshotSchema>;
+type QuotaResponse = z.infer<typeof quotaResponseSchema>;
 
-const quotaLabels: Record<string, { label: string; unit: UsageBalance["unit"] }> = {
-  chat: { label: "Chat credits", unit: "credits" },
-  completions: { label: "Code completions", unit: "requests" },
-  premium_interactions: { label: "Premium requests", unit: "requests" },
-};
+class CopilotCliError extends Error {
+  readonly code: "not_found" | "unauthenticated" | "timeout" | "protocol" | "rpc";
 
-function publicCommandError(error: unknown): Error {
-  const message = error instanceof Error ? error.message : "";
-  if (/\b401\b|bad credentials|authentication failed|not logged in/i.test(message)) {
-    return new Error("GitHub CLI authentication failed. Run gh auth login, then refresh usage.");
+  constructor(
+    code: "not_found" | "unauthenticated" | "timeout" | "protocol" | "rpc",
+    message: string,
+  ) {
+    super(message);
+    this.code = code;
   }
-  if (/\b403\b|\b404\b|forbidden|not found/i.test(message)) {
-    return new Error(
-      "GitHub did not allow access to Copilot quota for this account. Verify Copilot access and try again.",
-    );
-  }
-  if (/\b429\b|rate limit/i.test(message)) {
-    return new Error("GitHub rate-limited the Copilot quota request. Try refreshing later.");
-  }
-  return new Error(
-    "GitHub CLI request failed. Check that gh is installed, authenticated, and online.",
-  );
 }
 
-async function ghApi<T>(args: string[], schema: z.ZodType<T>): Promise<T> {
-  try {
-    const { stdout } = await execCommand("gh", args, {
-      timeout: commandTimeoutMs,
-      maxBuffer: 256 * 1024,
+function normalizeHost(host: string | undefined): string {
+  const raw = (host ?? "https://github.com").trim();
+  if (!raw) return "https://github.com";
+  return raw.replace(/\/+$/, "");
+}
+
+function resolveCommand(scope: UsageScope): string {
+  const launch = scope.launch;
+  if (
+    launch &&
+    launch.command &&
+    !isWrapperLaunch({ launch, expectedBinary: copilotBinary })
+  ) {
+    return launch.command;
+  }
+  return copilotBinary;
+}
+
+function resolveCopilotHome(scope: UsageScope): string | undefined {
+  if (scope.kind === "session") {
+    return scope.env.COPILOT_HOME || scope.launch?.env.COPILOT_HOME || undefined;
+  }
+  return scope.launch?.env.COPILOT_HOME || undefined;
+}
+
+function buildChildEnv(copilotHome?: string): NodeJS.ProcessEnv {
+  if (!copilotHome) return { ...process.env };
+  return { ...process.env, COPILOT_HOME: copilotHome };
+}
+
+async function queryCopilotCli(options: {
+  command?: string;
+  copilotHome?: string;
+}): Promise<{ auth: AuthStatus; quota: QuotaResponse }> {
+  const command = options.command ?? copilotBinary;
+  const child = spawnProcess(command, ["--headless", "--stdio", "--no-auto-update"], {
+    stdio: "pipe",
+    env: buildChildEnv(options.copilotHome),
+  });
+
+  let stdoutBuffer = Buffer.alloc(0);
+  let nextId = 1;
+  let closed = false;
+  let fatalError: Error | null = null;
+
+  const pending = new Map<
+    number,
+    { resolve: (value: unknown) => void; reject: (error: Error) => void }
+  >();
+
+  const failAll = (error: Error) => {
+    if (!fatalError) fatalError = error;
+    for (const entry of pending.values()) {
+      entry.reject(error);
+    }
+    pending.clear();
+  };
+
+  const timer = setTimeout(() => {
+    failAll(
+      new CopilotCliError(
+        "timeout",
+        "GitHub Copilot CLI timed out while fetching usage. Try refreshing again.",
+      ),
+    );
+    void terminateProcess(child);
+  }, rpcTimeoutMs);
+
+  child.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT") {
+      failAll(
+        new CopilotCliError(
+          "not_found",
+          "GitHub Copilot CLI (copilot) was not found. Install Copilot CLI and run copilot login.",
+        ),
+      );
+      return;
+    }
+    failAll(
+      new CopilotCliError(
+        "rpc",
+        "Failed to start GitHub Copilot CLI. Check that copilot is installed and executable.",
+      ),
+    );
+  });
+
+  child.on("close", (code, signal) => {
+    closed = true;
+    if (pending.size > 0) {
+      failAll(
+        new CopilotCliError(
+          "rpc",
+          `GitHub Copilot CLI exited before returning usage (code=${code ?? "null"}, signal=${signal ?? "null"}).`,
+        ),
+      );
+    }
+  });
+
+  child.stdout.on("data", (chunk: Buffer) => {
+    stdoutBuffer = Buffer.concat([stdoutBuffer, chunk]);
+    if (stdoutBuffer.length > maxStdoutBytes) {
+      failAll(
+        new CopilotCliError(
+          "protocol",
+          "GitHub Copilot CLI returned an unexpectedly large response.",
+        ),
+      );
+      void terminateProcess(child);
+      return;
+    }
+
+    while (true) {
+      const headerEnd = stdoutBuffer.indexOf("\r\n\r\n");
+      if (headerEnd === -1) break;
+      const header = stdoutBuffer.subarray(0, headerEnd).toString("ascii");
+      const lengthMatch = /Content-Length:\s*(\d+)/i.exec(header);
+      if (!lengthMatch) {
+        failAll(
+          new CopilotCliError(
+            "protocol",
+            "GitHub Copilot CLI returned an unrecognized JSON-RPC frame.",
+          ),
+        );
+        void terminateProcess(child);
+        return;
+      }
+      const bodyLength = Number(lengthMatch[1]);
+      const bodyStart = headerEnd + 4;
+      if (stdoutBuffer.length < bodyStart + bodyLength) break;
+
+      const bodyText = stdoutBuffer.subarray(bodyStart, bodyStart + bodyLength).toString("utf8");
+      stdoutBuffer = stdoutBuffer.subarray(bodyStart + bodyLength);
+
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(bodyText);
+      } catch {
+        continue;
+      }
+      const parsed = rpcResponseSchema.safeParse(parsedJson);
+      if (!parsed.success || typeof parsed.data.id !== "number") continue;
+
+      const waiter = pending.get(parsed.data.id);
+      if (!waiter) continue;
+      pending.delete(parsed.data.id);
+
+      if (parsed.data.error) {
+        const msg = parsed.data.error.message ?? "RPC request failed";
+        if (/not authenticated|unauthorized|401|login/i.test(msg)) {
+          waiter.reject(
+            new CopilotCliError(
+              "unauthenticated",
+              "GitHub Copilot CLI is not authenticated. Run copilot login, then refresh usage.",
+            ),
+          );
+        } else {
+          waiter.reject(
+            new CopilotCliError("rpc", `GitHub Copilot CLI usage request failed: ${msg}`),
+          );
+        }
+      } else {
+        waiter.resolve(parsed.data.result);
+      }
+    }
+  });
+
+  // Drain stderr so the child process cannot block on a full pipe.
+  child.stderr.resume();
+
+  const callRpc = <T>(method: string, schema: z.ZodType<T>): Promise<T> => {
+    if (fatalError) return Promise.reject(fatalError);
+    if (closed) {
+      return Promise.reject(
+        new CopilotCliError("rpc", "GitHub Copilot CLI closed unexpectedly."),
+      );
+    }
+    const id = nextId++;
+    const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params: {} });
+    const frame = `Content-Length: ${Buffer.byteLength(payload, "utf8")}\r\n\r\n${payload}`;
+
+    return new Promise<T>((resolve, reject) => {
+      pending.set(id, {
+        resolve: (value) => {
+          const parsed = schema.safeParse(value);
+          if (!parsed.success) {
+            reject(
+              new CopilotCliError(
+                "protocol",
+                `GitHub Copilot CLI returned an unrecognized ${method} response.`,
+              ),
+            );
+            return;
+          }
+          resolve(parsed.data);
+        },
+        reject,
+      });
+
+      child.stdin.write(frame, (err) => {
+        if (err) {
+          pending.delete(id);
+          reject(
+            new CopilotCliError("rpc", "Failed to send request to GitHub Copilot CLI."),
+          );
+        }
+      });
     });
-    let response: unknown;
-    try {
-      response = JSON.parse(stdout);
-    } catch {
-      throw new Error("invalid-json");
+  };
+
+  try {
+    const auth = await callRpc("auth.getStatus", authStatusSchema);
+    if (!auth.isAuthenticated || !auth.login) {
+      throw new CopilotCliError(
+        "unauthenticated",
+        "GitHub Copilot CLI is not authenticated. Run copilot login, then refresh usage.",
+      );
     }
-    const parsed = schema.safeParse(response);
-    if (!parsed.success) throw new Error("invalid-response");
-    return parsed.data;
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      (error.message === "invalid-json" || error.message === "invalid-response")
-    ) {
-      throw new Error("GitHub returned an unrecognized Copilot usage response.");
+    const quota = await callRpc("account.getQuota", quotaResponseSchema);
+    return { auth, quota };
+  } finally {
+    clearTimeout(timer);
+    if (!child.stdin.destroyed) {
+      child.stdin.end();
     }
-    throw publicCommandError(error);
+    await terminateProcess(child);
   }
 }
 
@@ -109,83 +326,133 @@ function usableIsoDate(value: string | null | undefined): string | undefined {
   return Number.isFinite(time) ? new Date(time).toISOString() : undefined;
 }
 
-function quotaLabel(key: string, snapshot: QuotaSnapshot) {
-  const quotaId = snapshot.quota_id ?? key;
-  return quotaLabels[quotaId] ?? {
-    label: quotaId.replace(/[_-]+/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase()),
-    unit: "credits" as const,
+function quotaMeta(
+  key: string,
+  snapshot: QuotaSnapshot,
+): { label: string; shortLabel: string; unit: UsageBalance["unit"] } {
+  if (key === "chat") {
+    return snapshot.tokenBasedBilling
+      ? { label: "AI credits", shortLabel: "AIC", unit: "credits" }
+      : { label: "Chat", shortLabel: "chat", unit: "requests" };
+  }
+  if (key === "completions") {
+    return { label: "Code completions", shortLabel: "comp", unit: "requests" };
+  }
+  if (key === "premium_interactions") {
+    return { label: "Premium requests", shortLabel: "prem", unit: "requests" };
+  }
+  return {
+    label: key.replace(/[_-]+/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase()),
+    shortLabel: key.slice(0, 4),
+    unit: snapshot.tokenBasedBilling ? "credits" : "requests",
   };
 }
 
-function createReport(data: z.infer<typeof quotaResponseSchema>): UsageReport {
+function pickPrimaryQuotaKey(snapshots: Record<string, QuotaSnapshot>): string | undefined {
+  const isTokenBased = Object.values(snapshots).some((s) => s.tokenBasedBilling === true);
+  const preferredOrder = isTokenBased
+    ? ["chat", "premium_interactions", "completions"]
+    : ["premium_interactions", "chat", "completions"];
+
+  for (const key of preferredOrder) {
+    const snapshot = snapshots[key];
+    if (
+      snapshot &&
+      snapshot.hasQuota !== false &&
+      snapshot.isUnlimitedEntitlement !== true
+    ) {
+      return key;
+    }
+  }
+  return Object.entries(snapshots).find(
+    ([, snapshot]) =>
+      snapshot.hasQuota !== false && snapshot.isUnlimitedEntitlement !== true,
+  )?.[0];
+}
+
+function createReport(data: QuotaResponse): UsageReport {
+  const windows: UsageWindow[] = [];
   const balances: UsageBalance[] = [];
   const details: UsageDetail[] = [];
-  const resetAt = usableIsoDate(data.quota_reset_date_utc);
-  const observedTimes = Object.values(data.quota_snapshots)
-    .map((snapshot) => usableIsoDate(snapshot.timestamp_utc))
-    .filter((value): value is string => value !== undefined)
-    .map(Date.parse);
-  const observedAt =
-    observedTimes.length > 0 ? new Date(Math.max(...observedTimes)).toISOString() : undefined;
 
-  for (const [key, snapshot] of Object.entries(data.quota_snapshots)) {
-    const id = snapshot.quota_id ?? key;
-    const quota = quotaLabel(key, snapshot);
+  const isTokenBased = Object.values(data.quotaSnapshots).some(
+    (snapshot) => snapshot.tokenBasedBilling === true,
+  );
+  const primaryKey = pickPrimaryQuotaKey(data.quotaSnapshots);
 
-    if (
-      snapshot.overage_count !== undefined &&
-      snapshot.overage_count !== null &&
-      snapshot.overage_count > 0
-    ) {
+  for (const [key, snapshot] of Object.entries(data.quotaSnapshots)) {
+    const meta = quotaMeta(key, snapshot);
+    const resetAt = usableIsoDate(snapshot.resetDate);
+
+    if (snapshot.overage !== undefined && snapshot.overage !== null && snapshot.overage > 0) {
       balances.push({
-        id: `${id}-overage`,
-        label: `${quota.label} overage`,
-        shortLabel: "req",
-        used: snapshot.overage_count,
-        unit: "requests",
+        id: `${key}-overage`,
+        label: `${meta.label} overage`,
+        shortLabel: meta.unit === "credits" ? "cr" : "req",
+        used: snapshot.overage,
+        unit: meta.unit,
         tone: "danger",
       });
     }
-    if (snapshot.overage_permitted === true) {
+    if (snapshot.overageAllowedWithExhaustedQuota === true) {
       details.push({
-        id: `${id}-overage-enabled`,
-        label: `${quota.label} overage`,
-        value: "Overage is enabled",
+        id: `${key}-overage-enabled`,
+        label: `${meta.label} additional usage`,
+        value: "Enabled",
       });
     }
 
-    if (snapshot.unlimited === true) {
-      details.push({ id, label: quota.label, value: "Unlimited" });
+    if (snapshot.isUnlimitedEntitlement === true) {
+      details.push({ id: key, label: meta.label, value: "Unlimited" });
       continue;
     }
-    if (snapshot.has_quota === false) {
-      details.push({ id, label: quota.label, value: "No included quota" });
+    if (snapshot.hasQuota === false) {
+      details.push({ id: key, label: meta.label, value: "No included quota" });
       continue;
     }
 
-    const limit = snapshot.entitlement ?? undefined;
-    const remaining =
-      snapshot.quota_remaining ??
-      snapshot.remaining ??
-      (limit !== undefined && snapshot.percent_remaining != null
-        ? (limit * snapshot.percent_remaining) / 100
-        : undefined);
+    const limit = snapshot.entitlementRequests ?? undefined;
     const used =
-      limit !== undefined && remaining !== undefined
-        ? Math.max(0, limit - remaining)
-        : snapshot.credits_used ?? undefined;
+      snapshot.usedRequests ??
+      (limit !== undefined && snapshot.remainingPercentage != null
+        ? Math.max(0, limit * (1 - snapshot.remainingPercentage / 100))
+        : undefined);
+    const remaining =
+      limit !== undefined && used !== undefined
+        ? Math.max(0, limit - used)
+        : limit !== undefined && snapshot.remainingPercentage != null
+          ? (limit * snapshot.remainingPercentage) / 100
+          : undefined;
+    const usedPct =
+      snapshot.remainingPercentage != null
+        ? Math.max(0, Math.min(100, 100 - snapshot.remainingPercentage))
+        : limit !== undefined && limit > 0 && used !== undefined
+          ? Math.max(0, Math.min(100, (used / limit) * 100))
+          : undefined;
+
+    if (usedPct !== undefined) {
+      windows.push(
+        windowFromUsedPct({
+          id: key,
+          label: meta.label,
+          shortLabel: meta.shortLabel,
+          summary: key === primaryKey,
+          utilizationPct: usedPct,
+          ...(resetAt ? { resetsAt: resetAt } : {}),
+        }),
+      );
+    }
+
     if (limit === undefined && remaining === undefined && used === undefined) continue;
 
-    const usedPct =
-      limit !== undefined && limit > 0 && used !== undefined ? (used / limit) * 100 : undefined;
     balances.push({
-      id,
-      label: quota.label,
-      shortLabel: quota.unit === "credits" ? "cr" : "req",
+      id: key,
+      label: meta.label,
+      shortLabel: meta.shortLabel,
       ...(used !== undefined ? { used } : {}),
       ...(remaining !== undefined ? { remaining } : {}),
       ...(limit !== undefined ? { limit } : {}),
-      unit: quota.unit,
+      unit: meta.unit,
       ...(resetAt ? { resetsAt: resetAt } : {}),
       tone:
         usedPct !== undefined
@@ -194,16 +461,10 @@ function createReport(data: z.infer<typeof quotaResponseSchema>): UsageReport {
     });
   }
 
-  const planLabel = data.copilot_plan
-    ? `GitHub Copilot ${data.copilot_plan
-        .replace(/[_-]+/g, " ")
-        .replace(/\b\w/g, (letter) => letter.toUpperCase())}`
-    : undefined;
   return {
     status: "available",
-    ...(planLabel ? { planLabel } : {}),
-    ...(observedAt ? { observedAt } : {}),
-    windows: [],
+    planLabel: isTokenBased ? "GitHub Copilot (AI Credits)" : "GitHub Copilot",
+    windows,
     balances,
     ...(details.length > 0 ? { details } : {}),
   };
@@ -214,31 +475,58 @@ export function copilotUsageRegistration(): UsageSourceRegistration {
     id: "copilot-usage",
     label: "Copilot Usage",
     icon: "icon.svg",
+    provider: "copilot",
+    providers: ["copilot"],
+    locatorEnvKeys: ["COPILOT_HOME"],
     input: inputSchema,
-    async discover(scope) {
-      if (scope.kind !== "global") return [];
-      const user = await ghApi(["api", "--hostname", "github.com", "/user"], githubUserSchema);
+    async discover(scope): Promise<UsageAccount[]> {
+      if (scope.kind === "session") {
+        if (scope.offline || scope.provider !== "copilot") return [];
+      }
+
+      const command = resolveCommand(scope);
+      const copilotHome = resolveCopilotHome(scope);
+      const { auth, quota } = await queryCopilotCli({ command, copilotHome });
+      const login = auth.login!;
+      const host = normalizeHost(auth.host);
+
       return [
         {
-          key: hashAccountKey(`github-copilot:${user.id}`),
-          label: user.login,
+          key: hashAccountKey(`github-copilot:${host}:${login}`),
+          label: login,
           harness: "GitHub Copilot",
-          input: { accountId: user.id },
+          provider: "copilot",
+          input: {
+            login,
+            host,
+            ...(command !== copilotBinary ? { command } : {}),
+            ...(copilotHome ? { copilotHome } : {}),
+          },
+          report: createReport(quota),
         },
       ];
     },
-    async fetch(value) {
-      const { accountId } = inputSchema.parse(value);
-      const quota = await ghApi(
-        ["api", "--hostname", "github.com", "/copilot_internal/user"],
-        quotaResponseSchema,
-      );
-      if (quota.id !== accountId) {
-        throw new Error(
-          "The active GitHub account changed after usage discovery. Refresh the Usage list.",
-        );
+    async fetch(value): Promise<UsageReport> {
+      const { login, host, command, copilotHome } = inputSchema.parse(value);
+      try {
+        const { auth, quota } = await queryCopilotCli({ command, copilotHome });
+        const activeHost = normalizeHost(auth.host);
+        if (auth.login !== login || activeHost !== host) {
+          throw new Error(
+            "The active GitHub Copilot CLI account changed after usage discovery. Refresh the Usage list.",
+          );
+        }
+        return createReport(quota);
+      } catch (error) {
+        if (error instanceof CopilotCliError && error.code === "unauthenticated") {
+          return unavailable({
+            kind: "rejected",
+            status: 401,
+            refreshedBy: "copilot login",
+          });
+        }
+        throw error;
       }
-      return createReport(quota);
     },
   };
 }

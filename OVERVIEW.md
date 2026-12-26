@@ -1,5 +1,5 @@
-Copilot Usage adds GitHub Copilot quota balances to Paseo's Usage view. It reports available chat credits, code completions, premium requests, and any reported quota reset date.
+Copilot Usage adds GitHub Copilot quota balances and usage bars to Paseo's Usage view. It reports available AI credits, code completions, premium requests, and any reported quota reset date.
 
-The daemon uses the active GitHub CLI account on github.com. Sign in with `gh auth login` and make sure that account has Copilot access. The plugin calls GitHub's `/user` endpoint to identify the account and `/copilot_internal/user` to read quota data. The latter is an undocumented GitHub endpoint and may change.
+The daemon queries the local GitHub Copilot CLI (`copilot --headless --stdio --no-auto-update`) using its `auth.getStatus` and `account.getQuota` JSON-RPC methods—the same quota source used by `/usage` in Copilot CLI. Install GitHub Copilot CLI on the daemon host and sign in with `copilot login` using an account that has Copilot access. GitHub CLI (`gh`) is not required.
 
-The plugin does not read, save, or log authentication tokens. Quota requests stay on the daemon host and are sent to GitHub. It does not support GitHub Enterprise data-residency hosts.
+The plugin does not read, save, or log authentication tokens. Copilot CLI handles authentication and sends quota requests from the daemon host to GitHub.
